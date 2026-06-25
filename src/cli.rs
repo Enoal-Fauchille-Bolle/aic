@@ -35,6 +35,14 @@ pub struct Cli {
     )]
     pub auto_push: bool,
 
+    /// Interactively select model from the configured models list
+    #[arg(
+        short = 'm',
+        long = "model",
+        help = "Interactively select model from the configured models list"
+    )]
+    pub select_model: bool,
+
     #[command(subcommand)]
     pub command: Option<Commands>,
 }

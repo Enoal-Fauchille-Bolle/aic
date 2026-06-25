@@ -12,7 +12,7 @@ use config::Config;
 #[tokio::main]
 async fn main() -> Result<()> {
     // Load configuration
-    let config = Config::load()?;
+    let mut config = Config::load()?;
 
     // Parse CLI arguments
     let cli = parse_args();
@@ -20,12 +20,11 @@ async fn main() -> Result<()> {
     // Process commands or default behavior
     match &cli.command {
         Some(command) => {
-            commands::handle_commands(command, &config).await?;
+            commands::handle_commands(command, &mut config).await?;
         }
         None => {
             // No subcommand provided, default to generate behavior using cli directly
-            commands::generate_commit(&config, cli.auto_add, cli.auto_commit, cli.auto_push)
-                .await?;
+            commands::generate_commit(&mut config, cli).await?;
         }
     }
 

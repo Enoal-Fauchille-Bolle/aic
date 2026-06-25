@@ -53,6 +53,9 @@ pub struct Config {
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_prompt: Option<String>,
+
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub models: Vec<String>,
 }
 
 impl Default for Config {
@@ -63,6 +66,7 @@ impl Default for Config {
             model: Some("gpt-3.5-turbo".to_string()),
             system_prompt: Some(DEFAULT_SYSTEM_PROMPT.to_string()),
             user_prompt: Some(DEFAULT_USER_PROMPT.to_string()),
+            models: vec![],
         }
     }
 }
@@ -153,6 +157,11 @@ impl Config {
             model: override_config.model.or(base.model),
             system_prompt: override_config.system_prompt.or(base.system_prompt),
             user_prompt: override_config.user_prompt.or(base.user_prompt),
+            models: if override_config.models.is_empty() {
+                base.models
+            } else {
+                override_config.models
+            },
         }
     }
 
@@ -196,6 +205,16 @@ impl Config {
             "model" => self.model = value,
             "system_prompt" => self.system_prompt = value,
             "user_prompt" => self.user_prompt = value,
+            "models" => {
+                self.models = match value {
+                    Some(v) => v
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect(),
+                    None => vec![],
+                };
+            }
             _ => return Err(anyhow::anyhow!("Unknown configuration key: {}", key)),
         }
 
@@ -315,6 +334,7 @@ mod tests {
         // Create and save config directly to our test location
         let config = Config {
             api_token: Some("test_token".to_string()),
+            models: vec![],
             ..Default::default()
         };
 
@@ -341,6 +361,7 @@ mod tests {
             model: Some("test-model".to_string()),
             system_prompt: Some("test system prompt".to_string()),
             user_prompt: Some("test user prompt".to_string()),
+            models: vec![],
         };
 
         assert_eq!(config.get_api_token().unwrap(), "test-token");
@@ -356,6 +377,7 @@ mod tests {
             model: None,
             system_prompt: None,
             user_prompt: None,
+            models: vec![],
         };
 
         assert!(empty_config.get_api_token().is_err());
@@ -390,6 +412,7 @@ mod tests {
             model: Some("global-model".to_string()),
             system_prompt: Some("global system prompt".to_string()),
             user_prompt: Some("global user prompt".to_string()),
+            models: vec![],
         };
 
         let config_path = config_dir.join("config.toml");
@@ -400,11 +423,12 @@ mod tests {
 
         // Create project config file with api_base_url explicitly set to None
         let project_config = Config {
-            api_token: Some("project-token".to_string()), // Override token
-            api_base_url: None,                           // Use global URL
-            model: Some("project-model".to_string()),     // Override model
-            system_prompt: Some("project system prompt".to_string()), // Override system prompt
-            user_prompt: None,                            // Use global user prompt
+            api_token: Some("project-token".to_string()),
+            api_base_url: None,
+            model: Some("project-model".to_string()),
+            system_prompt: Some("project system prompt".to_string()),
+            user_prompt: None,
+            models: vec![],
         };
 
         let project_config_path = project_dir.join(".aic.toml");
