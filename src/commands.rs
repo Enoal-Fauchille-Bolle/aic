@@ -234,11 +234,9 @@ fn edit_commit_message(commit_message: &str) -> Result<String> {
 }
 
 /// Handle configuration commands
-async fn handle_config_command(config_cmd: &ConfigCommands) -> Result<()> {
+async fn handle_config_command(config: &mut Config, config_cmd: &ConfigCommands) -> Result<()> {
     match config_cmd {
         ConfigCommands::Get { key } => {
-            let config = Config::load()?;
-
             if let Some(value) = config.get(key) {
                 println!("{}: {}", key.bright_blue(), value);
             } else {
@@ -246,8 +244,6 @@ async fn handle_config_command(config_cmd: &ConfigCommands) -> Result<()> {
             }
         }
         ConfigCommands::Set { key, value } => {
-            let mut config = Config::load()?;
-
             config.set(key, value.clone())?;
 
             if let Some(val) = value {
@@ -265,7 +261,6 @@ async fn handle_config_command(config_cmd: &ConfigCommands) -> Result<()> {
         } => {
             println!("{}", "⚙️  Updating configuration...".blue());
 
-            let mut config = Config::load()?;
             let mut changes = 0;
 
             // Update each value if provided
@@ -312,9 +307,6 @@ async fn handle_config_command(config_cmd: &ConfigCommands) -> Result<()> {
             }
         }
         ConfigCommands::Show => {
-            // Load configuration
-            let config = Config::load()?;
-
             // Get paths for the different config files
             let global_config_path = Config::config_path()?;
             let project_config_path = Config::find_project_config()?;
@@ -327,7 +319,7 @@ async fn handle_config_command(config_cmd: &ConfigCommands) -> Result<()> {
         ConfigCommands::List => {
             // This is just an alias for Show in this implementation
             // Use Box::pin to avoid infinitely sized future from recursion
-            Box::pin(handle_config_command(&ConfigCommands::Show)).await?;
+            Box::pin(handle_config_command(config, &ConfigCommands::Show)).await?;
         }
     }
 
@@ -390,13 +382,13 @@ async fn ping_api(config: &Config) -> Result<()> {
 }
 
 /// Process commands or default behavior
-pub async fn handle_commands(cli: &Commands, config: &Config) -> Result<()> {
+pub async fn handle_commands(cli: &Commands, config: &mut Config) -> Result<()> {
     match cli {
         Commands::Ping => {
             ping_api(config).await?;
         }
         Commands::Config(config_cmd) => {
-            handle_config_command(config_cmd).await?;
+            handle_config_command(config, config_cmd).await?;
         }
     }
 
@@ -526,15 +518,16 @@ mod tests {
             .output()
             .expect("Failed to init git repo");
 
+        let mut config = Config::default();
         // Test getting a default key
-        let result = handle_config_command(&ConfigCommands::Get {
+        let result = handle_config_command(&mut config, &ConfigCommands::Get {
             key: "system_prompt".to_string(),
         })
         .await;
         assert!(result.is_ok());
 
         // Test getting a non-existent key
-        let result = handle_config_command(&ConfigCommands::Get {
+        let result = handle_config_command(&mut config, &ConfigCommands::Get {
             key: "non_existent".to_string(),
         })
         .await;
@@ -562,8 +555,9 @@ mod tests {
             .output()
             .expect("Failed to init git repo");
 
+        let mut config = Config::default();
         // Test setting a value
-        let result = handle_config_command(&ConfigCommands::Set {
+        let result = handle_config_command(&mut config, &ConfigCommands::Set {
             key: "model".to_string(),
             value: Some("test_model".to_string()),
         })
@@ -575,7 +569,8 @@ mod tests {
         assert_eq!(config.get("model"), Some(&"test_model".to_string()));
 
         // Test unsetting a value
-        let result = handle_config_command(&ConfigCommands::Set {
+        let mut config = Config::default();
+        let result = handle_config_command(&mut config, &ConfigCommands::Set {
             key: "model".to_string(),
             value: None,
         })
@@ -609,7 +604,8 @@ mod tests {
             .expect("Failed to init git repo");
 
         // Test setting multiple values
-        let result = handle_config_command(&ConfigCommands::Setup {
+        let mut config = Config::default();
+        let result = handle_config_command(&mut config, &ConfigCommands::Setup {
             api_token: Some("test_token".to_string()),
             api_base_url: Some("https://test.api".to_string()),
             model: Some("test-model".to_string()),
@@ -637,7 +633,8 @@ mod tests {
         );
 
         // Test setup with no values (should not error)
-        let result = handle_config_command(&ConfigCommands::Setup {
+        let mut config = Config::default();
+        let result = handle_config_command(&mut config, &ConfigCommands::Setup {
             api_token: None,
             api_base_url: None,
             model: None,
@@ -675,7 +672,7 @@ mod tests {
         config.save().unwrap();
 
         // Test listing configuration
-        let result = handle_config_command(&ConfigCommands::List).await;
+        let result = handle_config_command(&mut config, &ConfigCommands::List).await;
         assert!(result.is_ok());
     }
 
@@ -735,7 +732,8 @@ mod tests {
 
         // Test the show command - we can only verify it executes without errors
         // Actual output would need to be captured and verified in a more complex test
-        let result = handle_config_command(&ConfigCommands::Show).await;
+        let mut config = Config::default();
+        let result = handle_config_command(&mut config, &ConfigCommands::Show).await;
         assert!(result.is_ok());
     }
 }
