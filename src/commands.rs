@@ -8,7 +8,7 @@ use colored::Colorize;
 use dialoguer::{theme::ColorfulTheme, Select};
 use std::env;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::process::Command;
 use tempfile::Builder;
 use uuid::Uuid;
@@ -124,7 +124,8 @@ pub async fn generate_commit(config: &mut Config, cli: Cli) -> Result<()> {
     println!("{}", commit_command.bright_white());
 
     if cli.auto_commit {
-        execute_commit(&commit_message)?;
+        // Non-interactive on purpose: -c means "don't ask me anything"
+        execute_commit(&commit_message, false)?;
         // Push changes if auto_push is enabled
         if cli.auto_push {
             git::push_changes()?;
@@ -136,28 +137,131 @@ pub async fn generate_commit(config: &mut Config, cli: Cli) -> Result<()> {
     Ok(())
 }
 
-/// Execute the git commit with the provided message
-fn execute_commit(commit_message: &str) -> Result<()> {
-    println!("\n{}", "🚀 Executing git commit...".blue());
+/// What to do after a `git commit` that failed (e.g. rejected by a git hook)
+enum RetryChoice {
+    Retry,
+    RestageAndRetry,
+    Edit,
+    Abort,
+}
 
-    // Execute the git commit command
-    let status = Command::new("git")
-        .arg("commit")
-        .arg("-m")
-        .arg(commit_message)
-        .status()
-        .context("Failed to execute git commit command")?;
+/// Execute the git commit with the provided message.
+///
+/// When `allow_retry` is set and a terminal is attached, a failed commit (a hook
+/// rejecting it, an empty index, ...) opens a menu instead of throwing the
+/// message away: the same message can be committed again, possibly after
+/// re-staging the files a hook rewrote, or after editing the message itself.
+fn execute_commit(commit_message: &str, allow_retry: bool) -> Result<()> {
+    let mut message = commit_message.to_string();
 
-    if status.success() {
-        println!("{}", "🎉 Commit created successfully!".green().bold());
-    } else {
+    loop {
+        println!("\n{}", "🚀 Executing git commit...".blue());
+
+        let status = Command::new("git")
+            .arg("commit")
+            .arg("-m")
+            .arg(&message)
+            .status()
+            .context("Failed to execute git commit command")?;
+
+        if status.success() {
+            println!("{}", "🎉 Commit created successfully!".green().bold());
+            return Ok(());
+        }
+
         println!("{}", "❌ Git commit command failed:".red().bold());
         if let Some(code) = status.code() {
             println!("Exit code: {code}");
         }
+
+        if !allow_retry || !io::stdin().is_terminal() {
+            print_manual_commit_command(&message);
+            anyhow::bail!("Git commit failed");
+        }
+
+        match prompt_retry_choice()? {
+            RetryChoice::Retry => {}
+            RetryChoice::RestageAndRetry => {
+                // A failed re-staging is not fatal: fall through to the commit,
+                // which fails again and brings the menu (and the message) back.
+                if let Err(err) = stage_tracked_changes() {
+                    println!("{}", format!("⚠️  {err}").yellow());
+                }
+            }
+            RetryChoice::Edit => {
+                message = edit_commit_message(&message)?;
+            }
+            RetryChoice::Abort => {
+                print_manual_commit_command(&message);
+                anyhow::bail!("Git commit aborted");
+            }
+        }
+    }
+}
+
+/// Ask the user what to do with a commit message git just rejected
+fn prompt_retry_choice() -> Result<RetryChoice> {
+    loop {
+        println!("\n{}", "The commit message was kept.".blue());
+        println!("  {} Retry with the same message", "[r]".bright_white());
+        println!(
+            "  {} Re-stage modified files ('git add -u') and retry",
+            "[s]".bright_white()
+        );
+        println!("  {} Edit the message, then retry", "[e]".bright_white());
+        println!("  {} Abort", "[a]".bright_white());
+        print!("{} ", "What do you want to do? [R/s/e/a]:".yellow().bold());
+        io::stdout().flush()?;
+
+        let mut input = String::new();
+        if io::stdin().read_line(&mut input)? == 0 {
+            // stdin closed: keep asking would loop forever
+            return Ok(RetryChoice::Abort);
+        }
+        let input = input.trim().to_lowercase();
+
+        if input.is_empty() || input.starts_with('r') {
+            return Ok(RetryChoice::Retry);
+        } else if input.starts_with('s') {
+            return Ok(RetryChoice::RestageAndRetry);
+        } else if input.starts_with('e') {
+            return Ok(RetryChoice::Edit);
+        } else if input.starts_with('a') {
+            return Ok(RetryChoice::Abort);
+        }
+
+        println!("{}", "⚠️  Invalid option.".yellow());
+    }
+}
+
+/// Stage the changes hooks made to already tracked files ('git add -u')
+fn stage_tracked_changes() -> Result<()> {
+    println!("{}", "📦 Re-staging modified files...".blue());
+
+    let status = Command::new("git")
+        .args(["add", "-u"])
+        .status()
+        .context("Failed to stage changes with git add -u")?;
+
+    if !status.success() {
+        return Err(anyhow::anyhow!("Failed to stage changes with git add -u"));
     }
 
     Ok(())
+}
+
+/// Print the commit command so a message we could not commit stays recoverable
+fn print_manual_commit_command(commit_message: &str) {
+    let escaped_message = commit_message.replace('"', "\\\"");
+
+    println!(
+        "\n{}",
+        "📋 Your commit message is not lost, you can run:".blue()
+    );
+    println!(
+        "{}",
+        format!("git commit -m \"{escaped_message}\"").bright_white()
+    );
 }
 
 /// Handle interactive commit options (execute/modify/cancel)
@@ -172,7 +276,7 @@ fn handle_commit_options(commit_message: &str, auto_push: bool) -> Result<()> {
 
     if input.is_empty() || input.starts_with('y') {
         // Execute directly
-        execute_commit(commit_message)?;
+        execute_commit(commit_message, true)?;
         // Push if auto_push is enabled and commit was successful
         if auto_push {
             git::push_changes()?;
@@ -186,30 +290,10 @@ fn handle_commit_options(commit_message: &str, auto_push: bool) -> Result<()> {
 
         let modified_message = edit_commit_message(commit_message)?;
 
-        // Execute git commit with the modified message
-        println!(
-            "{}",
-            "🚀 Executing git commit with modified message...".blue()
-        );
-
-        let status = Command::new("git")
-            .arg("commit")
-            .arg("-m")
-            .arg(&modified_message)
-            .status()
-            .context("Failed to execute git commit command")?;
-
-        if status.success() {
-            println!("{}", "🎉 Commit created successfully!".green().bold());
-            // Push if auto_push is enabled and commit was successful
-            if auto_push {
-                git::push_changes()?;
-            }
-        } else {
-            println!("{}", "❌ Git commit command failed:".red().bold());
-            if let Some(code) = status.code() {
-                println!("Exit code: {code}");
-            }
+        execute_commit(&modified_message, true)?;
+        // Push if auto_push is enabled and commit was successful
+        if auto_push {
+            git::push_changes()?;
         }
     } else if input.starts_with('n') {
         println!("{}", "📝 Command not executed.".blue());
@@ -510,6 +594,18 @@ mod tests {
             .output()
             .unwrap();
 
+        // Configure git user so the commit does not depend on the host config
+        Command::new("git")
+            .args(["config", "user.name", "Test User"])
+            .current_dir(&tmp_dir)
+            .output()
+            .unwrap();
+        Command::new("git")
+            .args(["config", "user.email", "test@example.com"])
+            .current_dir(&tmp_dir)
+            .output()
+            .unwrap();
+
         // Create new file
         Command::new("touch")
             .args(["hello.py"])
@@ -524,8 +620,91 @@ mod tests {
             .output()
             .unwrap();
 
-        let status: std::result::Result<(), anyhow::Error> = execute_commit("Test commit message");
+        let status: std::result::Result<(), anyhow::Error> =
+            execute_commit("Test commit message", false);
         assert!(status.is_ok());
+    }
+
+    #[test]
+    fn test_execute_commit_failure_without_retry() {
+        let tmp_dir = Builder::new()
+            .prefix("test_execute_commit_failure_without_retry")
+            .tempdir()
+            .unwrap();
+        env::set_current_dir(&tmp_dir).unwrap();
+
+        // Initialize git repository, but stage nothing: git commit fails
+        Command::new("git")
+            .args(["init"])
+            .current_dir(&tmp_dir)
+            .output()
+            .unwrap();
+        Command::new("git")
+            .args(["config", "user.name", "Test User"])
+            .current_dir(&tmp_dir)
+            .output()
+            .unwrap();
+        Command::new("git")
+            .args(["config", "user.email", "test@example.com"])
+            .current_dir(&tmp_dir)
+            .output()
+            .unwrap();
+
+        let result = execute_commit("Test commit message", false);
+
+        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().to_string(), "Git commit failed");
+    }
+
+    #[test]
+    fn test_stage_tracked_changes() {
+        let tmp_dir = Builder::new()
+            .prefix("test_stage_tracked_changes")
+            .tempdir()
+            .unwrap();
+        env::set_current_dir(&tmp_dir).unwrap();
+
+        Command::new("git")
+            .args(["init"])
+            .current_dir(&tmp_dir)
+            .output()
+            .unwrap();
+        Command::new("git")
+            .args(["config", "user.name", "Test User"])
+            .current_dir(&tmp_dir)
+            .output()
+            .unwrap();
+        Command::new("git")
+            .args(["config", "user.email", "test@example.com"])
+            .current_dir(&tmp_dir)
+            .output()
+            .unwrap();
+
+        // Track a file through a first commit
+        fs::write(tmp_dir.path().join("hook_target.txt"), "before").unwrap();
+        Command::new("git")
+            .args(["add", "."])
+            .current_dir(&tmp_dir)
+            .output()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-m", "initial"])
+            .current_dir(&tmp_dir)
+            .output()
+            .unwrap();
+
+        // Simulate a hook rewriting a tracked file, leaving it unstaged
+        fs::write(tmp_dir.path().join("hook_target.txt"), "after").unwrap();
+
+        assert!(stage_tracked_changes().is_ok());
+
+        // The rewritten file is now staged again
+        let staged = Command::new("git")
+            .args(["diff", "--staged", "--name-only"])
+            .current_dir(&tmp_dir)
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&staged.stdout).contains("hook_target.txt"));
     }
 
     #[test]
