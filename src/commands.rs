@@ -1,10 +1,11 @@
-use crate::cli::{Commands, ConfigCommands};
+use crate::cli::{Cli, Commands, ConfigCommands};
 use crate::config::Config;
 use crate::git;
 use crate::llm;
 use crate::ui;
 use anyhow::{Context, Result};
 use colored::Colorize;
+use dialoguer::{theme::ColorfulTheme, Select};
 use std::env;
 use std::fs;
 use std::io::{self, Write};
@@ -12,18 +13,51 @@ use std::process::Command;
 use tempfile::Builder;
 use uuid::Uuid;
 
+/// Interactively select a model from the configured models list
+pub fn pick_model(config: &mut Config) -> Result<()> {
+    if config.models.is_empty() {
+        return Err(anyhow::anyhow!(
+            "No models configured. Set a list with: aic config set models \"model1, model2\""
+        ));
+    }
+
+    let current_model = config.get_model().to_string();
+    let default_index = config
+        .models
+        .iter()
+        .position(|m| m == &current_model)
+        .unwrap_or(0);
+
+    let items: Vec<String> = config
+        .models
+        .iter()
+        .map(|m| {
+            if m == &current_model {
+                format!("{} (current)", m)
+            } else {
+                m.clone()
+            }
+        })
+        .collect();
+
+    let selection = Select::with_theme(&ColorfulTheme::default())
+        .with_prompt("Select model")
+        .items(&items)
+        .default(default_index)
+        .interact()
+        .context("Failed to display model selector")?;
+
+    config.model = Some(config.models[selection].clone());
+    Ok(())
+}
+
 /// Generate a commit message using AI and optionally execute it and push
-pub async fn generate_commit(
-    config: &Config,
-    auto_add: bool,
-    auto_commit: bool,
-    auto_push: bool,
-) -> Result<()> {
+pub async fn generate_commit(config: &mut Config, cli: Cli) -> Result<()> {
     // Print header
     ui::print_header();
 
     // Auto-add changes if requested
-    if auto_add {
+    if cli.auto_add {
         println!("{}", "📦 Staging all changes...".blue());
         let status = Command::new("git")
             .args(["add", "."])
@@ -50,6 +84,11 @@ pub async fn generate_commit(
             "   Please add your changes with 'git add' first.".yellow()
         );
         return Ok(());
+    }
+
+    // Interactive model picker before any command
+    if cli.select_model {
+        pick_model(&mut *config)?;
     }
 
     // Get API token
@@ -84,14 +123,14 @@ pub async fn generate_commit(
     println!("{}", "📋 Commit command:".green().bold());
     println!("{}", commit_command.bright_white());
 
-    if auto_commit {
+    if cli.auto_commit {
         execute_commit(&commit_message)?;
         // Push changes if auto_push is enabled
-        if auto_push {
+        if cli.auto_push {
             git::push_changes()?;
         }
     } else {
-        handle_commit_options(&commit_message, auto_push)?;
+        handle_commit_options(&commit_message, cli.auto_push)?;
     }
 
     Ok(())
@@ -413,7 +452,17 @@ mod tests {
             .unwrap();
         env::set_current_dir(&tmp_dir).unwrap();
 
-        let result = generate_commit(&Config::default(), false, false, false).await;
+        let result = generate_commit(
+            &mut Config::default(),
+            Cli {
+                auto_add: false,
+                auto_commit: false,
+                auto_push: false,
+                select_model: false,
+                command: None,
+            },
+        )
+        .await;
 
         assert!(result.is_ok());
         assert!(matches!(result, Ok(())));
@@ -427,7 +476,17 @@ mod tests {
             .unwrap();
         env::set_current_dir(&tmp_dir).unwrap();
 
-        let result = generate_commit(&Config::default(), true, false, false).await;
+        let result = generate_commit(
+            &mut Config::default(),
+            Cli {
+                auto_add: true,
+                auto_commit: false,
+                auto_push: false,
+                select_model: false,
+                command: None,
+            },
+        )
+        .await;
         assert!(result.is_err());
 
         // Match and check the error message
@@ -520,16 +579,22 @@ mod tests {
 
         let mut config = Config::default();
         // Test getting a default key
-        let result = handle_config_command(&mut config, &ConfigCommands::Get {
-            key: "system_prompt".to_string(),
-        })
+        let result = handle_config_command(
+            &mut config,
+            &ConfigCommands::Get {
+                key: "system_prompt".to_string(),
+            },
+        )
         .await;
         assert!(result.is_ok());
 
         // Test getting a non-existent key
-        let result = handle_config_command(&mut config, &ConfigCommands::Get {
-            key: "non_existent".to_string(),
-        })
+        let result = handle_config_command(
+            &mut config,
+            &ConfigCommands::Get {
+                key: "non_existent".to_string(),
+            },
+        )
         .await;
         assert!(result.is_ok());
     }
@@ -557,10 +622,13 @@ mod tests {
 
         let mut config = Config::default();
         // Test setting a value
-        let result = handle_config_command(&mut config, &ConfigCommands::Set {
-            key: "model".to_string(),
-            value: Some("test_model".to_string()),
-        })
+        let result = handle_config_command(
+            &mut config,
+            &ConfigCommands::Set {
+                key: "model".to_string(),
+                value: Some("test_model".to_string()),
+            },
+        )
         .await;
         assert!(result.is_ok());
 
@@ -570,10 +638,13 @@ mod tests {
 
         // Test unsetting a value
         let mut config = Config::default();
-        let result = handle_config_command(&mut config, &ConfigCommands::Set {
-            key: "model".to_string(),
-            value: None,
-        })
+        let result = handle_config_command(
+            &mut config,
+            &ConfigCommands::Set {
+                key: "model".to_string(),
+                value: None,
+            },
+        )
         .await;
         assert!(result.is_ok());
 
@@ -605,13 +676,16 @@ mod tests {
 
         // Test setting multiple values
         let mut config = Config::default();
-        let result = handle_config_command(&mut config, &ConfigCommands::Setup {
-            api_token: Some("test_token".to_string()),
-            api_base_url: Some("https://test.api".to_string()),
-            model: Some("test-model".to_string()),
-            system_prompt: Some("test system prompt".to_string()),
-            user_prompt: Some("test user prompt".to_string()),
-        })
+        let result = handle_config_command(
+            &mut config,
+            &ConfigCommands::Setup {
+                api_token: Some("test_token".to_string()),
+                api_base_url: Some("https://test.api".to_string()),
+                model: Some("test-model".to_string()),
+                system_prompt: Some("test system prompt".to_string()),
+                user_prompt: Some("test user prompt".to_string()),
+            },
+        )
         .await;
         assert!(result.is_ok());
 
@@ -634,13 +708,16 @@ mod tests {
 
         // Test setup with no values (should not error)
         let mut config = Config::default();
-        let result = handle_config_command(&mut config, &ConfigCommands::Setup {
-            api_token: None,
-            api_base_url: None,
-            model: None,
-            system_prompt: None,
-            user_prompt: None,
-        })
+        let result = handle_config_command(
+            &mut config,
+            &ConfigCommands::Setup {
+                api_token: None,
+                api_base_url: None,
+                model: None,
+                system_prompt: None,
+                user_prompt: None,
+            },
+        )
         .await;
         assert!(result.is_ok());
     }
@@ -700,6 +777,7 @@ mod tests {
             api_token: Some("global-token".to_string()),
             api_base_url: Some("https://global-api.com".to_string()),
             model: Some("global-model".to_string()),
+            models: vec!["global-model".to_string()],
             system_prompt: Some("global system prompt".to_string()),
             user_prompt: Some("global user prompt".to_string()),
         };
@@ -714,6 +792,7 @@ mod tests {
             api_token: None,
             api_base_url: None,
             model: Some("project-model".to_string()),
+            models: vec!["project-model".to_string()],
             system_prompt: Some("project system prompt".to_string()),
             user_prompt: None,
         };

@@ -35,6 +35,10 @@ pub fn print_config_table(config: &Config) {
     table.add_row(row!["api_base_url", config.get_api_base_url()]);
     table.add_row(row!["model", config.get_model()]);
 
+    if !config.models.is_empty() {
+        table.add_row(row!["models", config.models.join(", ")]);
+    }
+
     // System prompt (truncated if too long)
     let system_prompt = config.get_system_prompt();
     const MAX_PROMPT_LENGTH: usize = 50;
